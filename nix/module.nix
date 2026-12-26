@@ -1,15 +1,16 @@
 # NixOS module: the translation server as a systemd user service on localhost:11434.
 #
-# It runs from a checkout of this repository through its run.sh (the flake dev shell plus the uv
-# venv), because the converted model, the venv and the compile cache live in that checkout; see
-# the README for the one-time model conversion. Started at login, restarted on failure. The
+# It runs the flake's package (the server and its Python environment, built from uv.lock), so the
+# system pins it, garbage collection keeps it, and a switch that changes it restarts the service.
+# The converted model and the compile cache stay in a checkout of this repository (`directory`);
+# see the README for the one-time model conversion. Started at login, restarted on failure. The
 # server frees the model after `idleUnloadSeconds` idle and reloads it in ~2 s.
 #
-# run.sh calls `nix develop`, so flakes must be enabled for the user.
+# Code changes reach the service through the flake input: push, update the input, switch. To try
+# local changes first, stop the service and use `./run.sh` in the checkout.
 {
   config,
   lib,
-  pkgs,
   ...
 }:
 
@@ -30,7 +31,13 @@ in
       type = lib.types.str;
       default = "${config.users.users.${cfg.user}.home}/local-llm-npu-translator";
       defaultText = lib.literalExpression ''"''${config.users.users.''${user}.home}/local-llm-npu-translator"'';
-      description = "Checkout of this repository, with the converted model (its run.sh starts the server).";
+      description = "Checkout of this repository, with the converted model (models/) and the compile cache (.cache/).";
+    };
+
+    package = lib.mkOption {
+      type = lib.types.package;
+      defaultText = lib.literalExpression "local-llm-npu-translator.packages.\${system}.default";
+      description = "The server to run (the flake's module sets its own package).";
     };
 
     devices = lib.mkOption {
@@ -59,17 +66,17 @@ in
       wantedBy = [ "default.target" ];
       unitConfig.ConditionUser = cfg.user;
 
-      path = with pkgs; [
-        bash
-        coreutils
-        git # nix develop reads the project flake from its git checkout
-        config.nix.package
-      ];
+      # Models and caches are found in the checkout (the package's own code is in the store).
+      environment = {
+        NPU_TRANSLATOR_HOME = cfg.directory;
+        HF_HOME = "${cfg.directory}/.cache/hf";
+      };
 
       serviceConfig = {
+        WorkingDirectory = cfg.directory;
         ExecStart = lib.escapeShellArgs (
           [
-            "${cfg.directory}/run.sh"
+            (lib.getExe cfg.package)
             "--idle-unload"
             (toString cfg.idleUnloadSeconds)
           ]
@@ -92,7 +99,6 @@ in
         MemorySwapMax = 0;
         Restart = "on-failure";
         RestartSec = 5;
-        SuccessExitStatus = 143; # SIGTERM on stop, passed back through `nix develop`
       };
     };
   };

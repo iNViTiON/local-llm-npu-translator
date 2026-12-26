@@ -1,12 +1,41 @@
 {
   description = "Local NPU translation backend (OpenVINO, Intel AI Boost)";
 
-  inputs.nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
+  inputs = {
+    nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
 
-  outputs = { self, nixpkgs }:
+    # uv2nix builds the server's Python environment from uv.lock (packages.default, which the
+    # NixOS module runs), with the same versions `uv sync` puts in the dev shell's .venv.
+    pyproject-nix = {
+      url = "github:pyproject-nix/pyproject.nix";
+      inputs.nixpkgs.follows = "nixpkgs";
+    };
+    uv2nix = {
+      url = "github:pyproject-nix/uv2nix";
+      inputs.pyproject-nix.follows = "pyproject-nix";
+      inputs.nixpkgs.follows = "nixpkgs";
+    };
+    pyproject-build-systems = {
+      url = "github:pyproject-nix/build-system-pkgs";
+      inputs.pyproject-nix.follows = "pyproject-nix";
+      inputs.uv2nix.follows = "uv2nix";
+      inputs.nixpkgs.follows = "nixpkgs";
+    };
+  };
+
+  outputs =
+    {
+      self,
+      nixpkgs,
+      pyproject-nix,
+      uv2nix,
+      pyproject-build-systems,
+    }:
     let
+      inherit (nixpkgs) lib;
       system = "x86_64-linux";
       pkgs = import nixpkgs { inherit system; config.allowUnfree = true; };
+      python = pkgs.python312;
 
       # OpenVINO >= 2026.0 loads the NPU compiler from its own libs dir; it is not in the pip wheel.
       npuCompiler = pkgs.stdenv.mkDerivation {
@@ -26,18 +55,83 @@
       };
 
       runtimeLibs = with pkgs; [ stdenv.cc.cc.lib zlib ocl-icd tbb_2022 level-zero ];
-    in {
-      # The server as a systemd user service (runs from a checkout; see nix/module.nix).
-      nixosModules.default = import ./nix/module.nix;
+      # For the dev shell and the package alike. The NPU user-mode driver and level-zero must match the
+      # kernel firmware: use the system ones first.
+      libraryPath = "/run/opengl-driver/lib:${lib.makeLibraryPath runtimeLibs}";
 
-      packages.${system}.npu-compiler = npuCompiler;
+      workspace = uv2nix.lib.workspace.loadWorkspace { workspaceRoot = ./.; };
+
+      # The wheels' native libraries are patched by autoPatchelf; these say where to find what the
+      # OpenVINO wheels need, and put the NPU compiler next to OpenVINO's NPU plugin.
+      openvinoLibs = final: "${final.openvino}/${python.sitePackages}/openvino/libs";
+      overrides = final: prev: {
+        openvino = prev.openvino.overrideAttrs (old: {
+          buildInputs = (old.buildInputs or [ ]) ++ runtimeLibs;
+          postInstall = (old.postInstall or "") + ''
+            ln -s ${npuCompiler}/lib/*.so $out/${python.sitePackages}/openvino/libs/
+          '';
+        });
+        openvino-tokenizers = prev.openvino-tokenizers.overrideAttrs (old: {
+          buildInputs = (old.buildInputs or [ ]) ++ runtimeLibs;
+          preFixup = (old.preFixup or "") + ''
+            addAutoPatchelfSearchPath ${openvinoLibs final}
+          '';
+        });
+        openvino-genai = prev.openvino-genai.overrideAttrs (old: {
+          buildInputs = (old.buildInputs or [ ]) ++ runtimeLibs;
+          preFixup = (old.preFixup or "") + ''
+            addAutoPatchelfSearchPath ${openvinoLibs final}
+          '';
+        });
+      };
+
+      pythonSet = (pkgs.callPackage pyproject-nix.build.packages { inherit python; }).overrideScope (
+        lib.composeManyExtensions [
+          pyproject-build-systems.overlays.wheel
+          (workspace.mkPyprojectOverlay { sourcePreference = "wheel"; })
+          overrides
+        ]
+      );
+
+      # Only what serving needs: no dev or convert (torch) groups.
+      venv = pythonSet.mkVirtualEnv "npu-translator-env" workspace.deps.default;
+
+      # The server from the store. Its converted model and compile cache stay in a checkout:
+      # NPU_TRANSLATOR_HOME (default: the current directory) names it.
+      npuTranslator =
+        pkgs.runCommand "npu-translator-${pythonSet.npu-translator.version}"
+          {
+            nativeBuildInputs = [ pkgs.makeWrapper ];
+            meta.mainProgram = "npu-translator";
+          }
+          ''
+            makeWrapper ${venv}/bin/npu-translator $out/bin/npu-translator \
+              --prefix LD_LIBRARY_PATH : ${libraryPath} \
+              --run 'export NPU_TRANSLATOR_HOME="''${NPU_TRANSLATOR_HOME:-$PWD}"' \
+              --run 'export HF_HOME="''${HF_HOME:-$NPU_TRANSLATOR_HOME/.cache/hf}"'
+          '';
+    in
+    {
+      # The server as a systemd user service (see nix/module.nix), running packages.default.
+      nixosModules.default =
+        { lib, pkgs, ... }:
+        {
+          imports = [ ./nix/module.nix ];
+          services.npu-translator.package =
+            lib.mkDefault
+              self.packages.${pkgs.stdenv.hostPlatform.system}.default;
+        };
+
+      packages.${system} = {
+        default = npuTranslator;
+        npu-compiler = npuCompiler;
+      };
 
       devShells.${system}.default = pkgs.mkShell {
-        packages = with pkgs; [ python312 uv git curl jq ];
+        packages = [ python pkgs.uv pkgs.git pkgs.curl pkgs.jq ];
         shellHook = ''
-          # NPU user-mode driver + level-zero must match the kernel firmware: use the system ones.
-          export LD_LIBRARY_PATH="/run/opengl-driver/lib:${pkgs.lib.makeLibraryPath runtimeLibs}''${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
-          export UV_PYTHON="${pkgs.python312}/bin/python3.12"
+          export LD_LIBRARY_PATH="${libraryPath}''${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+          export UV_PYTHON="${python}/bin/python3.12"
           export UV_PYTHON_DOWNLOADS=never
           export HF_HOME="$PWD/.cache/hf"
           # Expose the NPU compiler next to the OpenVINO NPU plugin (refreshed on every shell entry).

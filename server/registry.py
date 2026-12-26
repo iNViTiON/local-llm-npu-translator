@@ -2,13 +2,16 @@
 
 from __future__ import annotations
 
+import os
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Literal
 
 Backend = Literal["openvino", "openvino_seq2seq", "openvino_vlm", "stub"]
 
-ROOT = Path(__file__).resolve().parent.parent
+# Where the converted models (models/) and the caches (.cache/) live: the checkout by default. The Nix
+# package's code sits in the read-only store, so it is pointed at the checkout with NPU_TRANSLATOR_HOME.
+ROOT = Path(os.environ.get("NPU_TRANSLATOR_HOME") or Path(__file__).resolve().parent.parent)
 
 
 @dataclass(frozen=True)

@@ -121,8 +121,10 @@ The NPU is the quiet, power-efficient choice and keeps the GPU free; the GPU is 
 
 ### Running as a service
 
-On NixOS, the flake's module runs the server as a systemd user service from your checkout, started at login and
-restarted on failure:
+On NixOS, the flake's module runs the server as a systemd user service, started at login and restarted on failure.
+It runs the flake's package (`nix build`, or `nix run` in a checkout): the server with its Python environment built
+from `uv.lock` by [uv2nix](https://github.com/pyproject-nix/uv2nix), so the system pins it like any other package
+and a switch that changes it restarts the service.
 
 ```nix
 # flake.nix
@@ -139,8 +141,10 @@ services.npu-translator = {
 };
 ```
 
-The module only starts `run.sh`, so the checkout, its model conversion and flakes for that user are still needed.
-Elsewhere, any user service that runs `./run.sh` works.
+The converted model and the compile cache stay in the checkout (`directory`), so the checkout and its model
+conversion are still needed; the package finds them through `NPU_TRANSLATOR_HOME`, which the module sets. Code
+changes reach the service through the flake input (push, update the input, switch); to try them before that, stop
+the service and use `./run.sh`. Elsewhere, any user service that runs `./run.sh` works.
 
 ## Security
 

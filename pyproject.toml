@@ -16,6 +16,16 @@ dependencies = [
   "numpy",
 ]
 
+# The Nix package (flake.nix) runs this; from a checkout, `./run.sh` still runs `python -m server.main`.
+[project.scripts]
+npu-translator = "server.main:main"
+
+# A real package (not a uv "virtual" project) so that Nix can build and install it; `license` as a string
+# needs setuptools 77.
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
 [dependency-groups]
 dev = ["pytest", "httpx"]
 # Export-time only (scripts.convert_translation_models): `uv sync --group convert`. Not needed to serve, and
